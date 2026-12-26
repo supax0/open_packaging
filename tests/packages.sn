@@ -1,0 +1,234 @@
+// Packages that are written and read again, and packages that are refused.
+import archive.zip;
+import open_packaging;
+import std.panicking;
+import std.string.from_bytes;
+import std.slice.join;
+import xml.document;
+
+let document_type: string = "application/vnd.example.main+xml";
+let types_open: string = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">";
+
+def bytes_of(text: &str): vector u8 { return bytes_from_text(copy_text(text)); }
+
+def small_package(): vector u8 {
+    let package: mutable opc_package = new_opc_package();
+    let document: mutable opc_part = new_opc_part(&"/word/document.xml", &document_type, bytes_of(&"<a/>"));
+    assert(document.relate(&"http://example.com/image", &"media/picture.png") == "rId1");
+    assert(document.relate(&"http://example.com/link", &"https://example.com/?a=1&b=2", true) == "rId2");
+    package.relate(&office_document_relationship, &"word/document.xml");
+    assert(added(&mutable package, document) == 0);
+    assert(added(&mutable package, new_opc_part(&"/word/media/picture.png", &"image/png", [1, 2, 3])) == 1);
+    match write_opc_package(&package) with
+    | ok(file) -> { return file; }
+    | err(_) -> { assert(false); return []; };
+}
+
+def added(package: &mutable opc_package, part: opc_part): int {
+    return match package.add(part) with
+    | ok(position) -> position
+    | err(_) -> -1;
+}
+
+def error_of(file: &vector u8): string {
+    return match read_opc_package(file) with
+    | ok(_) -> ""
+    | err(error) -> error.message();
+}
+
+// An archive of entries that are given as names and texts.
+def archive_of(names: &vector string, texts: &vector string): vector u8 {
+    let entries: mutable vector zip_entry = [];
+    for i in 0..length(*names) { append(entries, new_zip_file(copy_text(&(*names)[i]), bytes_of(&(*texts)[i]), true)); }
+    match zip_encode(&entries) with
+    | ok(file) -> { return file; }
+    | err(_) -> { assert(false); return []; };
+}
+
+@@test
+def a_package_is_read_as_it_was_written(): unit {
+    match read_opc_package(&small_package()) with
+    | err(_) -> { assert(false); }
+    | ok(package) -> {
+        assert(length(*package.parts()) == 2);
+        match package.main_part() with
+        | err(_) -> { assert(false); }
+        | ok(main) -> {
+            let part: &opc_part = package.part(main);
+            assert(*part.name() == "/word/document.xml");
+            assert(*part.content_type() == document_type);
+            assert(*part.data() == bytes_of(&"<a/>"));
+            let links: &vector opc_relationship = part.relationships();
+            assert((*links)[1].external());
+            assert(*(*links)[1].target() == "https://example.com/?a=1&b=2");
+            match package.related_part(main, &"rId1") with
+            | err(_) -> { assert(false); }
+            | ok(picture) -> { assert(*package.part(picture).content_type() == "image/png"); };
+            match package.related_part(main, &"rId2") with
+            | err(error) -> { assert(error.message() == "invalid relationship: rId2"); }
+            | ok(_) -> { assert(false); };
+        };
+    };
+}
+
+// The names of ZIP entries must stay inside the package.
+@@test
+def names_that_leave_the_package_are_refused(): unit {
+    let types: string = concat(&types_open, &"</Types>");
+    for name in ["../evil.xml", "word/../../evil.xml", "/etc/passwd", «..\evil.xml», "C:/evil.xml"] {
+        let names: vector string = ["[Content_Types].xml", copy_text(&name)];
+        let texts: vector string = [copy_text(&types), "x"];
+        assert(error_of(&archive_of(&names, &texts)) == concat(&"unsafe entry name: ", &name));
+    }
+}
+
+@@test
+def bytes_that_are_not_text_are_refused(): unit {
+    let types: string = concat(&types_open, &"</Types>");
+    let name: string = from_bytes(&[0x61, 0x2F, 0x80]);
+    assert(error_of(&archive_of(&["[Content_Types].xml", copy_text(&name)], &[copy_text(&types), "x"])) == concat(&"unsafe entry name: ", &name));
+    match parse_opc_xml(&[0x3C, 0x61, 0x3E, 0x80, 0x3C, 0x2F, 0x61, 0x3E], &"/a.xml") with
+    | err(opc_error.invalid_text(part)) -> { assert(part == "/a.xml"); }
+    | _ -> { assert(false); };
+}
+
+@@test
+def names_that_differ_in_case_only_are_refused(): unit {
+    let types: string = concat(&types_open, &"</Types>");
+    let file: vector u8 = archive_of(&["[Content_Types].xml", "word/a.xml", "WORD/A.xml"], &[types, "x", "y"]);
+    assert(error_of(&file) == "two parts have the same name: /WORD/A.xml");
+}
+
+@@test
+def a_package_without_content_types_is_refused(): unit {
+    assert(error_of(&archive_of(&["a.xml"], &["x"])) == "the package has no [Content_Types].xml");
+}
+
+// No part may declare a document type, so entities cannot expand.
+@@test
+def a_document_type_is_refused(): unit {
+    let types: string = concat3(&"<!DOCTYPE Types [<!ENTITY a \"aaaa\">]>", &types_open, &"</Types>");
+    let file: vector u8 = archive_of(&["[Content_Types].xml"], &[types]);
+    assert(error_of(&file) == "a document type declaration in the part: [Content_Types].xml");
+}
+
+// A compressed entry of a million zeros against smaller limits.
+@@test
+def expanded_sizes_and_entries_are_limited(): unit {
+    let zeros: mutable vector u8 = [];
+    for _ in 0..1000000 { append(zeros, 0); }
+    let entries: vector zip_entry = [new_zip_file("zeros.bin", zeros, true)];
+    match zip_encode(&entries) with
+    | err(_) -> { assert(false); }
+    | ok(file) -> {
+        assert(length(file) < 10000);
+        match read_opc_package(&file, new_opc_limits(5000, 1000, 1000)) with
+        | ok(_) -> { assert(false); }
+        | err(error) -> { assert(error.message() == "the ZIP archive is damaged, too large or not supported"); };
+    };
+    match read_opc_package(&small_package(), new_opc_limits(2, 100000, 100000)) with
+    | ok(_) -> { assert(false); }
+    | err(error) -> { assert(error.message() == "the package has too many entries"); };
+}
+
+@@test
+def an_encrypted_file_is_named_as_such(): unit {
+    assert(error_of(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0]) == "the file is encrypted or in the older binary format");
+}
+
+@@test
+def relationships_with_one_id_twice_are_refused(): unit {
+    let types: string = concat(&types_open, &"<Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>");
+    let twice: string = "<Relationships><Relationship Id=\"r\" Type=\"t\" Target=\"a.xml\"/><Relationship Id=\"r\" Type=\"t\" Target=\"b.xml\"/></Relationships>";
+    let file: vector u8 = archive_of(&["[Content_Types].xml", "_rels/.rels", "a.xml"], &[types, twice, "x"]);
+    assert(error_of(&file) == "invalid relationship: r");
+}
+
+@@test
+def a_relationship_of_the_strict_edition_is_found(): unit {
+    let types: string = concat(&types_open, &"<Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>");
+    let strict: string = "<Relationships><Relationship Id=\"r\" Type=\"http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument\" Target=\"/a.xml\"/></Relationships>";
+    match read_opc_package(&archive_of(&["[Content_Types].xml", "_rels/.rels", "a.xml"], &[types, strict, "x"])) with
+    | err(_) -> { assert(false); }
+    | ok(package) -> {
+        match package.main_part() with
+        | ok(position) -> { assert(position == 0); }
+        | err(_) -> { assert(false); };
+    };
+}
+
+@@test
+def part_names_follow_the_grammar(): unit {
+    for name in ["/a.xml", "/word/document.xml", "/a%20b.xml", "/صور/وجه.png"] { assert(valid_opc_part_name(&name)); }
+    for name in ["", "/", "a.xml", "/a/", "//a", "/a//b", "/a./b", "/a.", "/./a", "/../a", "/a%2Fb", "/a%5Cb", "/a%41b", "/a b", "/a%2"] {
+        assert(!valid_opc_part_name(&name));
+    }
+}
+
+@@test
+def targets_are_resolved_and_shortened(): unit {
+    assert(resolve_opc_target(&"/word/document.xml", &"media/a.png") == "/word/media/a.png");
+    assert(resolve_opc_target(&"/word/document.xml", &"../custom/a.xml") == "/custom/a.xml");
+    assert(resolve_opc_target(&"/word/document.xml", &"/xl/a.xml") == "/xl/a.xml");
+    assert(resolve_opc_target(&"/", &"word/document.xml") == "/word/document.xml");
+    assert(relative_opc_target(&"/word/document.xml", &"/word/media/a.png") == "media/a.png");
+    assert(relative_opc_target(&"/xl/worksheets/sheet1.xml", &"/xl/media/a.png") == "../media/a.png");
+    assert(relative_opc_target(&"/", &"/word/document.xml") == "word/document.xml");
+}
+
+@@test
+def core_properties_are_read_as_they_were_written(): unit {
+    let properties: mutable opc_core_properties = new_opc_core_properties();
+    assert(properties.set(opc_property.title(), &"تقرير <2026>"));
+    assert(properties.set(opc_property.created(), &"2026-01-02T03:04:05Z"));
+    assert(!properties.set(opc_property.modified(), &"yesterday"));
+    let package: mutable opc_package = new_opc_package();
+    match add_opc_core_properties(&mutable package, &properties) with
+    | err(_) -> { assert(false); }
+    | ok(_) -> { };
+    match write_opc_package(&package) with
+    | err(_) -> { assert(false); }
+    | ok(file) -> {
+        match read_opc_package(&file) with
+        | err(_) -> { assert(false); }
+        | ok(again) -> {
+            match read_opc_core_properties(&again) with
+            | err(_) -> { assert(false); }
+            | ok(found) -> {
+                assert(*found.value(opc_property.title()) == "تقرير <2026>");
+                assert(*found.value(opc_property.created()) == "2026-01-02T03:04:05Z");
+                assert(*found.value(opc_property.modified()) == "");
+            };
+        };
+    };
+}
+
+@@test
+def a_control_character_is_refused_when_written(): unit {
+    let writer: mutable opc_xml_writer = new_opc_xml_writer();
+    writer.element(&"a", &from_bytes(&[0x61, 0x01]));
+    match writer.finish(&"/a.xml") with
+    | ok(_) -> { assert(false); }
+    | err(error) -> { assert(error.message() == "a text holds a character that XML does not allow, in the part: /a.xml"); };
+}
+
+@@test
+def values_are_escaped_and_empty_elements_are_closed(): unit {
+    let writer: mutable opc_xml_writer = new_opc_xml_writer();
+    writer.start(&"a");
+    writer.value_element(&"b", &"c", &"<\"&");
+    writer.text(&"1 < 2 & 3");
+    match writer.finish(&"/a.xml") with
+    | err(_) -> { assert(false); }
+    | ok(data) -> {
+        match parse_opc_xml(&data, &"/a.xml") with
+        | err(_) -> { assert(false); }
+        | ok(document) -> {
+            let root: uint = xml_root(&document);
+            assert(xml_text(&document, root) == "1 < 2 & 3");
+            match opc_xml_child(&document, root, &"b") with
+            | none -> { assert(false); }
+            | some(b) -> { assert(opc_xml_attribute_or(&document, b, &"c", &"") == "<\"&"); };
+        };
+    };
+}

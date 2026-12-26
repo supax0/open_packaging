@@ -1,0 +1,18 @@
+// Open Packaging Conventions (ISO/IEC 29500-2): parts with content types and
+// relationships in a ZIP archive.
+module content_types { ar: أنواع_المحتوى };
+module core_properties { ar: الخصائص_الأساسية };
+module error { ar: أخطاء };
+module package { ar: حزمة };
+module part_name { ar: اسم_الجزء };
+module relationships { ar: العلاقات };
+module xml_part { ar: جزء_إكس_إم_إل };
+module xml_writer { ar: كاتب_إكس_إم_إل };
+
+عام استورد تغليف_مفتوح.الخصائص_الأساسية;
+عام استورد تغليف_مفتوح.أخطاء;
+عام استورد تغليف_مفتوح.حزمة;
+عام استورد تغليف_مفتوح.اسم_الجزء;
+عام استورد تغليف_مفتوح.العلاقات;
+عام استورد تغليف_مفتوح.جزء_إكس_إم_إل;
+عام استورد تغليف_مفتوح.كاتب_إكس_إم_إل;

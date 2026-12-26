@@ -1,0 +1,17 @@
+[package]
+name = "open_packaging"
+version = "0.1.2"
+description = "Open Packaging Conventions: the parts, content types and relationships of OOXML files."
+license = "MIT"
+repository = "https://github.com/supax0/open_packaging"
+
+[package.names]
+ar = "تغليف_مفتوح"
+
+[dependencies]
+archive = "0.1.2"
+datetime = "0.1.2"
+xml = "0.1.2"
+
+[lib]
+path = "src/open_packaging.sn"
